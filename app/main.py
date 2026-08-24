@@ -12,7 +12,6 @@ from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse
 from pydantic import BaseModel
 import psycopg2
-from psycopg2.pool import SimpleConnectionPool
 from psycopg2.extras import Json
 from contextlib import contextmanager
 from dotenv import load_dotenv
@@ -39,29 +38,80 @@ async def add_cache_headers(request, call_next):
 DATABASE_URL = os.environ.get("DATABASE_URL", "").strip()
 OWNER_SECRET = os.environ.get("OWNER_SECRET", "").strip()
 
-try:
-    if DATABASE_URL:
-        db_pool = SimpleConnectionPool(1, 10, dsn=DATABASE_URL)
-    else:
-        DB_CONFIG = {
-            "host": "localhost",
-            "port": 5432,
-            "user": "eric",
-            "password": "password123",
-            "database": "keep_social_graph",
-        }
-        db_pool = SimpleConnectionPool(1, 10, **DB_CONFIG)
-except Exception as e:
-    print(f"Database connection pool creation failed: {e}")
-    sys.exit(1)
+DB_CONFIG = {
+    "host": "localhost",
+    "port": 5432,
+    "user": "eric",
+    "password": "password123",
+    "database": "keep_social_graph",
+}
 
 @contextmanager
 def get_db_connection():
-    conn = db_pool.getconn()
+    if DATABASE_URL:
+        conn = psycopg2.connect(dsn=DATABASE_URL)
+    else:
+        conn = psycopg2.connect(**DB_CONFIG)
     try:
         yield conn
     finally:
-        db_pool.putconn(conn)
+        conn.close()
+
+# ── IN-MEMORY CACHE ─────────────────────────────────────────────────────────────
+CACHE_GRAPH = {"nodes": [], "edges": []}
+CACHE_NOTES = []
+CACHE_NODES = []
+
+def load_cache_from_db():
+    global CACHE_GRAPH, CACHE_NOTES, CACHE_NODES
+    try:
+        with get_db_connection() as conn:
+            with conn.cursor() as cursor:
+                # 1. Fetch graph data
+                nodes = []
+                edges = []
+                cursor.execute("SELECT id, name, type, metadata, contexts FROM nodes WHERE id <> 'eric_gan';")
+                for row in cursor.fetchall():
+                    nodes.append({"id": row[0], "name": row[1], "type": row[2], "metadata": row[3], "contexts": row[4]})
+                cursor.execute("SELECT id, source, target, type, context FROM edges WHERE source <> 'eric_gan' AND target <> 'eric_gan';")
+                for row in cursor.fetchall():
+                    edges.append({"id": row[0], "source": row[1], "target": row[2], "type": row[3], "context": row[4]})
+                CACHE_GRAPH = {"nodes": nodes, "edges": edges}
+
+                # 2. Fetch notes
+                cursor.execute(
+                    """
+                    SELECT id, title, content, color, pinned, source, created_at, updated_at
+                    FROM notes
+                    ORDER BY pinned DESC, updated_at DESC, id DESC;
+                    """
+                )
+                rows = cursor.fetchall()
+                CACHE_NOTES = [
+                    {
+                        "id": r[0],
+                        "title": r[1],
+                        "content": r[2],
+                        "color": r[3],
+                        "pinned": r[4],
+                        "source": r[5],
+                        "created_at": r[6].isoformat() if r[6] else None,
+                        "updated_at": r[7].isoformat() if r[7] else None,
+                    }
+                    for r in rows
+                ]
+
+                # 3. Fetch nodes list
+                cursor.execute("SELECT id, name, type, metadata, contexts FROM nodes ORDER BY name;")
+                n_rows = cursor.fetchall()
+                CACHE_NODES = [{"id": r[0], "name": r[1], "type": r[2], "metadata": r[3], "contexts": r[4]} for r in n_rows]
+                print(f"Cache loaded: {len(nodes)} graph nodes, {len(edges)} edges, {len(CACHE_NOTES)} notes.")
+    except Exception as e:
+        print(f"Warning: Failed to load cache from database: {e}")
+
+@app.on_event("startup")
+def startup_event():
+    load_cache_from_db()
 
 def require_owner(x_owner_token: Optional[str] = Header(default=None)):
     if not OWNER_SECRET:
@@ -193,7 +243,6 @@ def health_check():
 
 @app.api_route("/", methods=["GET", "HEAD"])
 def read_root():
-
     return FileResponse(os.path.join(static_dir, "index.html"))
 
 @app.get("/favicon.ico")
@@ -202,51 +251,13 @@ def get_favicon():
 
 @app.api_route("/api/graph", methods=["GET", "HEAD"])
 def get_graph_data():
-    nodes = []
-    edges = []
-    with get_db_connection() as conn:
-        with conn.cursor() as cursor:
-            try:
-                cursor.execute("SELECT id, name, type, metadata, contexts FROM nodes WHERE id <> 'eric_gan';")
-                for row in cursor.fetchall():
-                    nodes.append({"id": row[0], "name": row[1], "type": row[2], "metadata": row[3], "contexts": row[4]})
-                cursor.execute("SELECT id, source, target, type, context FROM edges WHERE source <> 'eric_gan' AND target <> 'eric_gan';")
-                for row in cursor.fetchall():
-                    edges.append({"id": row[0], "source": row[1], "target": row[2], "type": row[3], "context": row[4]})
-            except Exception as e:
-                raise HTTPException(status_code=500, detail=f"Database query failed: {e}")
-    return {"nodes": nodes, "edges": edges}
+    return CACHE_GRAPH
 
 # ── NOTES ENDPOINTS ─────────────────────────────────────────────────────────────
 
 @app.get("/api/notes")
 def list_notes():
-    with get_db_connection() as conn:
-        with conn.cursor() as cur:
-            try:
-                cur.execute(
-                    """
-                    SELECT id, title, content, color, pinned, source, created_at, updated_at
-                    FROM notes
-                    ORDER BY pinned DESC, updated_at DESC, id DESC;
-                    """
-                )
-                rows = cur.fetchall()
-            except Exception as e:
-                raise HTTPException(status_code=500, detail=f"Query failed: {e}")
-    return [
-        {
-            "id": r[0],
-            "title": r[1],
-            "content": r[2],
-            "color": r[3],
-            "pinned": r[4],
-            "source": r[5],
-            "created_at": r[6].isoformat() if r[6] else None,
-            "updated_at": r[7].isoformat() if r[7] else None,
-        }
-        for r in rows
-    ]
+    return CACHE_NOTES
 
 @app.post("/api/notes", status_code=201, dependencies=[Depends(require_owner)])
 def create_note(note: NoteCreate):
@@ -267,6 +278,7 @@ def create_note(note: NoteCreate):
                 raise HTTPException(status_code=400, detail=f"Create note failed: {e}")
         rebuild_graph_from_notes(conn)
         conn.commit()
+    load_cache_from_db()
     return {
         "id": row[0],
         "title": row[1],
@@ -308,6 +320,7 @@ def update_note(note_id: int, update: NoteUpdate):
                 raise HTTPException(status_code=400, detail=f"Update note failed: {e}")
         rebuild_graph_from_notes(conn)
         conn.commit()
+    load_cache_from_db()
     return {
         "id": row[0],
         "title": row[1],
@@ -360,27 +373,19 @@ def delete_note(note_id: int):
             except Exception as e:
                 conn.rollback()
                 raise HTTPException(status_code=400, detail=f"Delete note failed: {e}")
-        # Commit immediately so DELETE FROM notes is permanently saved
         conn.commit()
-        # Rebuild graph in fresh committed transaction
         rebuild_graph_from_notes(conn)
+        conn.commit()
+    load_cache_from_db()
     return None
 
 # ── NODE & EDGE ENDPOINTS (Legacy/Direct) ──────────────────────────────────────
 
 @app.get("/api/nodes")
 def list_nodes(type: Optional[str] = Query(default=None)):
-    with get_db_connection() as conn:
-        with conn.cursor() as cur:
-            try:
-                if type:
-                    cur.execute("SELECT id, name, type, metadata, contexts FROM nodes WHERE type = %s ORDER BY name;", (type,))
-                else:
-                    cur.execute("SELECT id, name, type, metadata, contexts FROM nodes ORDER BY name;")
-                rows = cur.fetchall()
-            except Exception as e:
-                raise HTTPException(status_code=500, detail=f"Query failed: {e}")
-    return [{"id": r[0], "name": r[1], "type": r[2], "metadata": r[3], "contexts": r[4]} for r in rows]
+    if type:
+        return [n for n in CACHE_NODES if n["type"] == type]
+    return CACHE_NODES
 
 @app.post("/api/nodes", status_code=201, dependencies=[Depends(require_owner)])
 def create_node(node: NodeCreate):
@@ -396,6 +401,7 @@ def create_node(node: NodeCreate):
                 conn.rollback()
                 raise HTTPException(status_code=400, detail=f"Create failed: {e}")
         conn.commit()
+    load_cache_from_db()
     return {"id": row[0], "name": row[1], "type": row[2], "metadata": row[3], "contexts": row[4]}
 
 @app.put("/api/nodes/{node_id}", dependencies=[Depends(require_owner)])
@@ -419,6 +425,7 @@ def update_node(node_id: str, update: NodeUpdate):
                 conn.rollback()
                 raise HTTPException(status_code=400, detail=f"Update failed: {e}")
         conn.commit()
+    load_cache_from_db()
     return {"id": row[0], "name": row[1], "type": row[2], "metadata": row[3], "contexts": row[4]}
 
 @app.delete("/api/nodes/{node_id}", status_code=204, dependencies=[Depends(require_owner)])
@@ -436,6 +443,8 @@ def delete_node(node_id: str):
                 raise HTTPException(status_code=400, detail=f"Delete failed: {e}")
         conn.commit()
         rebuild_graph_from_notes(conn)
+        conn.commit()
+    load_cache_from_db()
     return None
 
 @app.post("/api/edges", status_code=201, dependencies=[Depends(require_owner)])
@@ -452,6 +461,7 @@ def create_edge(edge: EdgeCreate):
                 conn.rollback()
                 raise HTTPException(status_code=400, detail=f"Create edge failed: {e}")
         conn.commit()
+    load_cache_from_db()
     return {"id": row[0], "source": row[1], "target": row[2], "type": row[3], "context": row[4]}
 
 @app.delete("/api/edges/{edge_id}", status_code=204, dependencies=[Depends(require_owner)])
@@ -467,6 +477,7 @@ def delete_edge(edge_id: int):
                 conn.rollback()
                 raise HTTPException(status_code=400, detail=f"Delete failed: {e}")
         conn.commit()
+    load_cache_from_db()
     return None
 
 @app.post("/api/sync")
@@ -496,6 +507,7 @@ def trigger_sync():
         with conn.cursor() as cur:
             cur.execute("INSERT INTO sync_metadata (last_successful_sync) VALUES (%s);", (synced_at,))
         conn.commit()
+    load_cache_from_db()
     return {"status": "success", "synced_at": synced_at.isoformat()}
 
 app.mount("/static", StaticFiles(directory=static_dir), name="static")

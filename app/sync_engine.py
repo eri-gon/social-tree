@@ -65,7 +65,7 @@ def merge_graphs(graphs: list[dict]) -> dict:
     edges_list = [{"source": src, "target": tgt, "type": et} for src, tgt, et in merged_edges]
     return {"nodes": list(merged_nodes.values()), "edges": edges_list}
 
-def run_sync(db_pool) -> dict:
+def run_sync(get_db_connection) -> dict:
     """
     Execute a full sync cycle using Google Takeout Keep files.
     """
@@ -123,67 +123,65 @@ def run_sync(db_pool) -> dict:
     edges = merged_graph["edges"]
 
     # 4. Upsert into PostgreSQL
-    conn = db_pool.getconn()
-    try:
-        with conn.cursor() as cur:
-            # 4a. Clear existing graph data to remove obsolete/ghost nodes
-            cur.execute("DELETE FROM nodes;")
+    with get_db_connection() as conn:
+        try:
+            with conn.cursor() as cur:
+                # 4a. Clear existing graph data to remove obsolete/ghost nodes
+                cur.execute("DELETE FROM nodes;")
 
-            # 4b. Upsert nodes
-            for node in nodes:
-                cur.execute(
-                    """
-                    INSERT INTO nodes (id, name, type, metadata, contexts)
-                    VALUES (%s, %s, %s, %s, %s)
-                    ON CONFLICT (id) DO UPDATE SET
-                        name     = EXCLUDED.name,
-                        type     = EXCLUDED.type,
-                        metadata = EXCLUDED.metadata,
-                        contexts = EXCLUDED.contexts;
-                    """,
-                    (
-                        node["id"],
-                        node["name"],
-                        node["type"],
-                        Json(node.get("metadata", [])),
-                        Json(node.get("contexts", [])),
-                    ),
-                )
+                # 4b. Upsert nodes
+                for node in nodes:
+                    cur.execute(
+                        """
+                        INSERT INTO nodes (id, name, type, metadata, contexts)
+                        VALUES (%s, %s, %s, %s, %s)
+                        ON CONFLICT (id) DO UPDATE SET
+                            name     = EXCLUDED.name,
+                            type     = EXCLUDED.type,
+                            metadata = EXCLUDED.metadata,
+                            contexts = EXCLUDED.contexts;
+                        """,
+                        (
+                            node["id"],
+                            node["name"],
+                            node["type"],
+                            Json(node.get("metadata", [])),
+                            Json(node.get("contexts", [])),
+                        ),
+                    )
 
-            # 4b. Upsert edges
-            # Build a node-context lookup for edge context inference
-            node_contexts = {n["id"]: n.get("contexts", []) for n in nodes}
+                # 4b. Upsert edges
+                # Build a node-context lookup for edge context inference
+                node_contexts = {n["id"]: n.get("contexts", []) for n in nodes}
 
-            for edge in edges:
-                source = edge["source"]
-                target = edge["target"]
-                etype  = edge["type"]
+                for edge in edges:
+                    source = edge["source"]
+                    target = edge["target"]
+                    etype  = edge["type"]
 
-                # Infer context: membership edges use the target group name;
-                # introduction edges use the first shared context.
-                if etype == "membership":
-                    context = target
-                else:
-                    src_ctxs = node_contexts.get(source, [])
-                    tgt_ctxs = node_contexts.get(target, [])
-                    shared   = [c for c in src_ctxs if c in tgt_ctxs]
-                    context  = shared[0] if shared else None
+                    # Infer context: membership edges use the target group name;
+                    # introduction edges use the first shared context.
+                    if etype == "membership":
+                        context = target
+                    else:
+                        src_ctxs = node_contexts.get(source, [])
+                        tgt_ctxs = node_contexts.get(target, [])
+                        shared   = [c for c in src_ctxs if c in tgt_ctxs]
+                        context  = shared[0] if shared else None
 
-                cur.execute(
-                    """
-                    INSERT INTO edges (source, target, type, context)
-                    VALUES (%s, %s, %s, %s)
-                    ON CONFLICT (source, target, type) DO UPDATE SET
-                        context = EXCLUDED.context;
-                    """,
-                    (source, target, etype, context),
-                )
+                    cur.execute(
+                        """
+                        INSERT INTO edges (source, target, type, context)
+                        VALUES (%s, %s, %s, %s)
+                        ON CONFLICT (source, target, type) DO UPDATE SET
+                            context = EXCLUDED.context;
+                        """,
+                        (source, target, etype, context),
+                    )
 
-        conn.commit()
-    except Exception:
-        conn.rollback()
-        raise
-    finally:
-        db_pool.putconn(conn)
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
 
     return {"nodes_synced": len(nodes), "edges_synced": len(edges)}
