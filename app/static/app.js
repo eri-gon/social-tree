@@ -21,6 +21,20 @@ document.addEventListener("DOMContentLoaded", () => {
         setTimeout(() => el.remove(), 3100);
     }
 
+    // ── Hybrid Static / Live API Detection ───────────────────────────────────────
+    const hostname = window.location.hostname;
+    const port = window.location.port;
+    const isSameOriginBackend =
+        hostname.endsWith(".onrender.com") ||
+        ((hostname === "localhost" || hostname === "127.0.0.1") && port === "8000");
+    const configuredApiBase = (
+        (window.SOCIAL_TREE_CONFIG && window.SOCIAL_TREE_CONFIG.apiBaseUrl) || ""
+    ).replace(/\/$/, "");
+    const API_BASE = isSameOriginBackend ? "" : configuredApiBase;
+    const IS_STATIC_HOST = !isSameOriginBackend;
+    let liveBackendSynced = isSameOriginBackend;
+    let liveGraphCache = null;
+
     // ── API Helper ───────────────────────────────────────────────────────────────
     async function apiCall(method, path, body = null) {
         const opts = {
@@ -29,7 +43,8 @@ document.addEventListener("DOMContentLoaded", () => {
         };
         if (isOwner) opts.headers["X-Owner-Token"] = ownerKey;
         if (body) opts.body = JSON.stringify(body);
-        const res = await fetch(path, opts);
+        const url = path.startsWith("http") ? path : `${API_BASE}${path}`;
+        const res = await fetch(url, opts);
         if (!res.ok) {
             const err = await res.json().catch(() => ({ detail: res.statusText }));
             throw new Error(err.detail || res.statusText);
@@ -236,6 +251,19 @@ document.addEventListener("DOMContentLoaded", () => {
     let hasLoadedNotes = false;
     async function loadNotes(force = false) {
         if (hasLoadedNotes && !force) return;
+        if (IS_STATIC_HOST && !force && !liveBackendSynced) {
+            try {
+                const res = await fetch("./data/notes.json", { cache: "no-cache" });
+                if (res.ok) {
+                    allNotes = await res.json();
+                    hasLoadedNotes = true;
+                    renderNotesGrid();
+                    return;
+                }
+            } catch (err) {
+                console.warn("Static notes snapshot unavailable, falling back to live API:", err);
+            }
+        }
         try {
             allNotes = await apiCall("GET", "/api/notes");
             hasLoadedNotes = true;
@@ -671,30 +699,61 @@ document.addEventListener("DOMContentLoaded", () => {
     }
 
     let hasLoadedGraph = false;
+    let hasSetupGraphControls = false;
+
+    function applyGraphData(data) {
+        allNodes = data.nodes || [];
+        allLinks = data.edges || [];
+        hasLoadedGraph = true;
+
+        // Restore saved positions if available
+        const saved = getSavedPositions();
+        allNodes.forEach(n => {
+            if (saved[n.id]) {
+                n.x = saved[n.id].x;
+                n.y = saved[n.id].y;
+            }
+        });
+
+        updateGraph();
+        if (!hasSetupGraphControls) {
+            setupSearch();
+            setupFilters();
+            hasSetupGraphControls = true;
+        }
+    }
+
     function refreshGraph(force = false) {
         if (hasLoadedGraph && !force && allNodes.length > 0) {
             updateGraph();
             return;
         }
-        fetch("/api/graph")
+
+        if (IS_STATIC_HOST && !force) {
+            if (liveGraphCache) {
+                applyGraphData(liveGraphCache);
+                return;
+            }
+            fetch("./data/graph.json", { cache: "no-cache" })
+                .then(r => {
+                    if (!r.ok) throw new Error("Static graph snapshot unavailable");
+                    return r.json();
+                })
+                .then(data => applyGraphData(data))
+                .catch(() => {
+                    fetch(`${API_BASE}/api/graph`)
+                        .then(r => r.json())
+                        .then(data => applyGraphData(data))
+                        .catch(err => console.error("Error loading graph:", err));
+                });
+            return;
+        }
+
+        fetch(`${API_BASE}/api/graph`)
             .then(r => r.json())
             .then(data => {
-                allNodes = data.nodes;
-                allLinks = data.edges;
-                hasLoadedGraph = true;
-                
-                // Restore saved positions if available
-                const saved = getSavedPositions();
-                allNodes.forEach(n => {
-                    if (saved[n.id]) {
-                        n.x = saved[n.id].x;
-                        n.y = saved[n.id].y;
-                    }
-                });
-
-                updateGraph();
-                setupSearch();
-                setupFilters();
+                liveGraphCache = data;
+                applyGraphData(data);
             })
             .catch(err => {
                 console.error("Error loading graph:", err);
@@ -982,8 +1041,45 @@ document.addEventListener("DOMContentLoaded", () => {
         });
     }
 
+    // ── Background Live Sync (Hybrid Static Mode) ───────────────────────────────
+    async function syncWithLiveBackend() {
+        if (!IS_STATIC_HOST || !API_BASE) return;
+        updateSyncStatus("syncing", "Snapshot · waking API…");
+        try {
+            const [notesRes, graphRes] = await Promise.all([
+                fetch(`${API_BASE}/api/notes`),
+                fetch(`${API_BASE}/api/graph`),
+            ]);
+            if (!notesRes.ok || !graphRes.ok) {
+                throw new Error("Live API returned non-OK status");
+            }
+            const [liveNotes, liveGraph] = await Promise.all([
+                notesRes.json(),
+                graphRes.json(),
+            ]);
+            liveBackendSynced = true;
+            liveGraphCache = liveGraph;
+
+            // Only replace notes if user hasn't made pending owner writes
+            if (pendingCreations.size === 0) {
+                allNotes = liveNotes;
+                hasLoadedNotes = true;
+                renderNotesGrid();
+            }
+            if (graphView.classList.contains("active") || hasLoadedGraph) {
+                applyGraphData(liveGraph);
+            }
+            updateSyncStatus("synced", "Synced");
+        } catch (err) {
+            console.warn("Background live API sync skipped (showing static snapshot):", err);
+            updateSyncStatus("synced", "Snapshot");
+        }
+    }
+
     // ── Initial Load ─────────────────────────────────────────────────────────────
-    loadNotes();
+    loadNotes().then(() => {
+        syncWithLiveBackend();
+    });
 
 
     document.addEventListener("keydown", e => {

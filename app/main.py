@@ -7,6 +7,7 @@ from typing import Optional, List
 from urllib.parse import urlparse
 
 from fastapi import FastAPI, HTTPException, Depends, Header, Query
+from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse
@@ -24,6 +25,26 @@ sys.path.insert(0, os.path.join(_ROOT, "parser"))
 from parser import parse_notes_text
 
 app = FastAPI(title="Personal CRM Social Graph")
+
+_default_origins = [
+    "https://eri-gon.github.io",
+    "http://localhost:8000",
+    "http://127.0.0.1:8000",
+    "http://localhost:8080",
+    "http://127.0.0.1:8080",
+]
+_extra_origins = [
+    o.strip().rstrip("/")
+    for o in os.environ.get("ALLOWED_ORIGINS", "").split(",")
+    if o.strip()
+]
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=list(dict.fromkeys(_default_origins + _extra_origins)),
+    allow_credentials=False,
+    allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS", "HEAD"],
+    allow_headers=["Content-Type", "X-Owner-Token"],
+)
 app.add_middleware(GZipMiddleware, minimum_size=500)
 
 @app.middleware("http")
@@ -511,3 +532,4 @@ def trigger_sync():
     return {"status": "success", "synced_at": synced_at.isoformat()}
 
 app.mount("/static", StaticFiles(directory=static_dir), name="static")
+app.mount("/", StaticFiles(directory=static_dir, html=True), name="static_root")

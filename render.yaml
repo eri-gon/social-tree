@@ -21,5 +21,7 @@ services:
         sync: false        # You paste this manually in the Render dashboard
       - key: OWNER_SECRET
         sync: false        # You paste this manually in the Render dashboard
+      - key: ALLOWED_ORIGINS
+        value: https://eri-gon.github.io
     healthCheckPath: /health
     autoDeploy: true       # Re-deploys on every git push to main
